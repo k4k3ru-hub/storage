@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -70,7 +71,22 @@ type compactionOutput struct {
 //   - 2026-11-02: Publish optional output provenance before deleting inputs.
 //   - 2026-09-23: Honor dataset policies that exclude reserved mutable objects.
 //   - 2026-08-18: Added.
-func (d *Dataset[T]) Compact(ctx context.Context, params CompactParams) (result CompactResult, err error) {
+func (d *Dataset[T]) Compact(ctx context.Context, params CompactParams) (CompactResult, error) {
+	return d.compact(ctx, params, nil)
+}
+
+// CompactSelection prepares replacement objects for the exact input selection.
+// It leaves the inputs intact and lets the caller publish or discard the replacement set.
+// The caller must serialize selection, compaction, reference publication and retirement.
+// Readers must use the selected reference to decide which objects are active.
+func (d *Dataset[T]) CompactSelection(ctx context.Context, params CompactParams, inputKeys []string) (CompactResult, error) {
+	if len(inputKeys) == 0 {
+		return CompactResult{}, fmt.Errorf("failed to compact dataset selection: input_keys=empty")
+	}
+	return d.compact(ctx, params, inputKeys)
+}
+
+func (d *Dataset[T]) compact(ctx context.Context, params CompactParams, selection []string) (result CompactResult, err error) {
 	operationErr := "failed to compact dataset"
 	if d == nil {
 		return result, fmt.Errorf("%s: dataset=null", operationErr)
@@ -99,6 +115,12 @@ func (d *Dataset[T]) Compact(ctx context.Context, params CompactParams) (result 
 	objects, err := d.compactionObjects(ctx, prefix)
 	if err != nil {
 		return result, fmt.Errorf("%s: %w", operationErr, err)
+	}
+	if selection != nil {
+		objects, err = selectCompactionObjects(objects, selection)
+		if err != nil {
+			return result, fmt.Errorf("%s: %w", operationErr, err)
+		}
 	}
 	if len(objects) < 2 {
 		single, ok := d.compactionPolicy.(interface{ CompactSingleObject() bool })
@@ -185,19 +207,7 @@ func (d *Dataset[T]) Compact(ctx context.Context, params CompactParams) (result 
 		return result, errors.Join(fmt.Errorf("%s: failed to clean up temporary outputs: %w", operationErr, err), rollbackErr)
 	}
 	temporaryCleaned = true
-	if d.beforeCompactionInputDeletion != nil {
-		publication := CompactResult{Compacted: true, InputFiles: inputKeys(inputs), OutputFiles: finalKeys(outputs), InputRows: inputRows, OutputRows: outputRows, DeduplicatedRows: deduplicatedRows, NumRows: outputRows, InputBytes: inputBytes, OutputBytes: publishedBytes}
-		if hookErr := d.beforeCompactionInputDeletion(ctx, publication); hookErr != nil {
-			rollbackErr := deleteAllCompactionObjects(context.WithoutCancel(ctx), deleter, published)
-			return result, errors.Join(fmt.Errorf("failed to compact dataset: failed to publish output provenance: %w", hookErr), rollbackErr)
-		}
-	}
-
-	if err := deleteCompactionObjects(ctx, deleter, inputKeys(inputs)); err != nil {
-		return result, fmt.Errorf("%s: failed to delete input objects: %w", operationErr, err)
-	}
-
-	result = CompactResult{
+	publication := CompactResult{
 		Compacted:        true,
 		InputFiles:       inputKeys(inputs),
 		OutputFiles:      finalKeys(outputs),
@@ -208,7 +218,43 @@ func (d *Dataset[T]) Compact(ctx context.Context, params CompactParams) (result 
 		InputBytes:       inputBytes,
 		OutputBytes:      publishedBytes,
 	}
-	return result, nil
+	if selection != nil {
+		return publication, nil
+	}
+	if d.beforeCompactionInputDeletion != nil {
+		hookPublication := publication
+		hookPublication.InputFiles = slices.Clone(publication.InputFiles)
+		hookPublication.OutputFiles = slices.Clone(publication.OutputFiles)
+		if hookErr := d.beforeCompactionInputDeletion(ctx, hookPublication); hookErr != nil {
+			rollbackErr := deleteAllCompactionObjects(context.WithoutCancel(ctx), deleter, published)
+			return result, errors.Join(fmt.Errorf("failed to compact dataset: failed to publish output provenance: %w", hookErr), rollbackErr)
+		}
+	}
+	if err := deleteCompactionObjects(ctx, deleter, publication.InputFiles); err != nil {
+		return result, fmt.Errorf("%s: failed to delete input objects: %w", operationErr, err)
+	}
+	return publication, nil
+}
+
+func selectCompactionObjects(objects []store.ObjectInfo, selection []string) ([]store.ObjectInfo, error) {
+	keys := make(map[string]struct{}, len(selection))
+	for _, key := range selection {
+		if _, found := keys[key]; found {
+			return nil, fmt.Errorf("duplicate selected input: key=%q", key)
+		}
+		keys[key] = struct{}{}
+	}
+	selected := make([]store.ObjectInfo, 0, len(selection))
+	for _, object := range objects {
+		if _, found := keys[object.Key]; found {
+			selected = append(selected, object)
+			delete(keys, object.Key)
+		}
+	}
+	if len(keys) != 0 {
+		return nil, fmt.Errorf("selected input files missing from partition: missing=%d", len(keys))
+	}
+	return selected, nil
 }
 
 func (d *Dataset[T]) beginCompaction(prefix string) bool {
