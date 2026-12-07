@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ObservationContext identifies an explicitly scoped collection lifetime.
@@ -57,18 +58,24 @@ func (r FundingRateObservation) Validate() error {
 type OpenInterestObservation struct {
 	Value OpenInterest
 	ObservationContext
+	// RequestStartedTimestamp is the optional local start of an acquisition window.
+	RequestStartedTimestamp *time.Time
 }
 
 // Validate validates an open-interest observation without changing its economic values.
 //
 // Version:
 //   - 2026-11-02: Added.
+//   - 2026-12-07: Validate the optional acquisition start against the wall-clock receipt time.
 func (r OpenInterestObservation) Validate() error {
 	if err := r.Value.Validate(); err != nil {
 		return fmt.Errorf("failed to validate open interest observation: %w", err)
 	}
 	if err := r.ObservationContext.Validate(); err != nil {
 		return fmt.Errorf("failed to validate open interest observation: %w", err)
+	}
+	if start := r.RequestStartedTimestamp; start != nil && (start.IsZero() || start.UTC().After(r.Value.ReceivedTimestamp.UTC())) {
+		return fmt.Errorf("failed to validate open interest observation: request_started_timestamp=invalid")
 	}
 	return nil
 }

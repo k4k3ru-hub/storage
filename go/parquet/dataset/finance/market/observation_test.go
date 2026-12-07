@@ -103,6 +103,7 @@ func TestObservationCompactionScopesAndPublication(t *testing.T) {
 				if fail {
 					return sentinel
 				}
+				result.InputFiles[0] = "unrelated.parquet"
 				return nil
 			}})
 			if err != nil {

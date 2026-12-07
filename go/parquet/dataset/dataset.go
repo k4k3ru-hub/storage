@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -233,7 +234,31 @@ func (d *Dataset[T]) Read(ctx context.Context, params ReadParams) (ReadResult[T]
 	if len(keys) == 0 {
 		return ReadResult[T]{}, fmt.Errorf("%w: %s", store.ErrNotFound, prefix)
 	}
+	return d.readKeys(ctx, keys)
+}
 
+// ReadSelection reads precisely the files selected by a validated partition reference.
+// An empty selection represents a published empty partition.
+func (d *Dataset[T]) ReadSelection(ctx context.Context, params ReadParams, keys []string) (ReadResult[T], error) {
+	prefix, err := d.partitionPrefix(params.Partition)
+	if err != nil {
+		return ReadResult[T]{}, err
+	}
+	keys = slices.Clone(keys)
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		if path.Clean(key) != key || path.Dir(key) != prefix || !strings.HasSuffix(strings.ToLower(key), ".parquet") {
+			return ReadResult[T]{}, fmt.Errorf("selected dataset object is outside the partition or has an invalid name: key=%q", key)
+		}
+		if _, exists := seen[key]; exists {
+			return ReadResult[T]{}, fmt.Errorf("duplicate selected dataset object: key=%q", key)
+		}
+		seen[key] = struct{}{}
+	}
+	return d.readKeys(ctx, keys)
+}
+
+func (d *Dataset[T]) readKeys(ctx context.Context, keys []string) (ReadResult[T], error) {
 	result := ReadResult[T]{Files: keys}
 	for _, key := range keys {
 		object, err := d.store.Open(ctx, key)
